@@ -2168,24 +2168,23 @@ button:focus-visible {
     return values.map((v, i) => v ? [] : ALL.filter(d => !PEERS[i].some(p => values[p] === d)));
   }
 
-  function findSingle(values, cand, only) {
-    const cells = only === undefined ? [...Array(81).keys()] : [only];
+  function findSingle(values, cand) {
     // Hidden singles in a box are the easiest to spot, then rows and columns
     for (const unit of UNITS) {
       for (const d of ALL) {
         const spots = unit.cells.filter(i => cand[i].includes(d));
-        if (spots.length === 1 && cells.includes(spots[0]) && unit.type === 'box') {
+        if (spots.length === 1 && unit.type === 'box') {
           return { kind: 'hidden', idx: spots[0], digit: d, unit };
         }
       }
     }
-    for (const i of cells) {
+    for (let i = 0; i < 81; i++) {
       if (cand[i].length === 1) return { kind: 'naked', idx: i, digit: cand[i][0] };
     }
     for (const unit of UNITS) {
       for (const d of ALL) {
         const spots = unit.cells.filter(i => cand[i].includes(d));
-        if (spots.length === 1 && cells.includes(spots[0])) {
+        if (spots.length === 1) {
           return { kind: 'hidden', idx: spots[0], digit: d, unit };
         }
       }
@@ -2261,16 +2260,16 @@ button:focus-visible {
   }
 
   /* Eliminate until a single appears, then keep only the eliminations it needed */
-  function deduce(values, only) {
+  function deduce(values) {
     const cand = candidatesFor(values);
     const elims = [];
-    let single = findSingle(values, cand, only);
+    let single = findSingle(values, cand);
     while (!single) {
       const e = findElimination(cand);
       if (!e) return null;
       for (const [i, d] of e.removes) cand[i] = cand[i].filter(x => x !== d);
       elims.push(e);
-      single = findSingle(values, cand, only);
+      single = findSingle(values, cand);
     }
     const needed = new Set();
     const need = (i, d) => needed.add(i * 10 + d);
@@ -2379,13 +2378,27 @@ button:focus-visible {
     return steps;
   }
 
-  /* Follow singles after a guess until a contradiction shows up (or not) */
-  function disprove(values, idx, digit) {
-    const grid = values.slice();
+  function place(grid, cand, idx, digit) {
     grid[idx] = digit;
+    cand[idx] = [];
+    for (const p of PEERS[idx]) if (cand[p].includes(digit)) cand[p] = cand[p].filter(x => x !== digit);
+  }
+
+  function remove(cand, list_) {
+    for (const [i, d] of list_) cand[i] = cand[i].filter(x => x !== d);
+  }
+
+  /* Empty cells, fewest candidates first */
+  const tightest = cand => [...Array(81).keys()].filter(i => cand[i].length > 1)
+    .sort((a, b) => cand[a].length - cand[b].length);
+
+  /* Assume a digit and follow the logic. Returns how it breaks, or null. */
+  function disprove(values, start, idx, digit, depth) {
+    const grid = values.slice();
+    const cand = start.slice();
     const chain = [];
+    place(grid, cand, idx, digit);
     for (;;) {
-      const cand = candidatesFor(grid);
       const dead = cand.findIndex((c, i) => !grid[i] && !c.length);
       if (dead >= 0) return { chain, why: `${name(dead)} has no digit left` };
       for (const u of UNITS) {
@@ -2396,56 +2409,84 @@ button:focus-visible {
         }
       }
       const s = findSingle(grid, cand);
-      if (!s) return null;
-      grid[s.idx] = s.digit;
-      chain.push([s.idx, s.digit]);
+      if (s) {
+        place(grid, cand, s.idx, s.digit);
+        chain.push([s.idx, s.digit]);
+        continue;
+      }
+      const e = findElimination(cand);
+      if (e) {
+        remove(cand, e.removes);
+        continue;
+      }
+      // Still stuck: allow one more level of "what if"
+      const t = depth > 1 && findTrial(grid, cand, depth - 1);
+      if (!t) return null;
+      remove(cand, [[t.idx, t.digit]]);
     }
   }
 
-  /* For positions beyond the patterns above: rule out the other candidates */
-  function trialSteps(values, preferred) {
-    const cand = candidatesFor(values);
-    const order = [...Array(81).keys()].filter(i => !values[i])
-      .sort((a, b) => cand[a].length - cand[b].length);
-    if (preferred >= 0) order.unshift(preferred);
-    for (const idx of order) {
-      const fails = [];
-      const survivors = [];
-      for (const d of cand[idx]) {
-        const r = disprove(values, idx, d);
-        if (r) fails.push({ d, ...r }); else survivors.push(d);
+  /* First candidate that can be proven impossible */
+  function findTrial(values, cand, depth) {
+    for (const idx of tightest(cand)) {
+      for (const digit of cand[idx]) {
+        const r = disprove(values, cand, idx, digit, depth);
+        if (r) return { idx, digit, depth, ...r };
       }
-      if (survivors.length !== 1) continue;
-      const digit = survivors[0];
-      const steps = [{
-        title: 'Test the candidates',
-        text: `No simple pattern works here. ${name(idx)} can be ${list(cand[idx])}. We will try the wrong ones and see what breaks.`,
-        target: idx, marks: { [idx]: cand[idx] }
-      }];
-      for (const f of fails) {
-        const moves = f.chain.map(([i, d]) => `${name(i)}=${d}`);
-        steps.push({
-          title: `Suppose it is ${f.d}`,
-          text: `${moves.length ? `Then these are forced: ${moves.join(', ')}. ` : ''}Now ${f.why}, so ${f.d} is wrong.`,
-          target: idx, elim: f.chain.map(x => x[0]),
-          marks: Object.fromEntries([[idx, [f.d]], ...f.chain.map(([i, d]) => [i, [d]])])
-        });
-      }
-      steps.push({
-        title: 'One candidate survives',
-        text: `Every other option leads to a contradiction, so ${name(idx)} must be ${digit}.`,
-        target: idx, marks: { [idx]: [digit] }
-      });
-      return { idx, digit, steps };
     }
     return null;
   }
 
-  /* Returns { type: 'place' | 'erase', idx, digit, steps } or null when solved */
-  function explain(values, solution, selected) {
-    const wrong = values.map((v, i) => (v && v !== solution[i] ? i : -1)).filter(i => i >= 0);
-    if (wrong.length) {
-      const idx = wrong.includes(selected) ? selected : wrong[0];
+  function trialStep(t, cand) {
+    const shown = t.chain.slice(0, 6).map(([i, d]) => `${name(i)}=${d}`).join(', ');
+    const more = t.chain.length > 6 ? ` and ${t.chain.length - 6} more` : '';
+    return {
+      title: `What if ${name(t.idx)} were ${t.digit}?`,
+      text: `It can be ${list(cand[t.idx])}. Try ${t.digit}: ${shown ? `this forces ${shown}${more}. ` : ''}` +
+        `${t.depth > 1 ? 'After testing the options that remain, ' : 'Then '}${t.why}. So cross out ${t.digit}.`,
+      target: t.idx, elim: t.chain.map(x => x[0]),
+      marks: Object.fromEntries([[t.idx, [t.digit]], ...t.chain.map(([i, d]) => [i, [d]])])
+    };
+  }
+
+  /* For positions beyond the patterns: cross out candidates until a single appears */
+  function advanced(values) {
+    const cand = candidatesFor(values);
+    const steps = [{
+      title: 'Advanced position',
+      text: 'No cell can be solved directly. We will cross out candidates until one can.'
+    }];
+    for (;;) {
+      const single = findSingle(values, cand);
+      if (single) {
+        const { idx, digit, unit } = single;
+        steps.push({
+          title: 'Now it is solved',
+          text: unit
+            ? `With those crossed out, ${name(idx)} is the only place for ${digit} in ${unit.name}.`
+            : `With those crossed out, ${digit} is the only digit left for ${name(idx)}.`,
+          target: idx, area: unit && unit.cells, marks: { [idx]: [digit] }
+        });
+        return { idx, digit, steps };
+      }
+      const e = findElimination(cand);
+      if (e) {
+        steps.push(elimStep(e, cand));
+        remove(cand, e.removes);
+        continue;
+      }
+      const t = findTrial(values, cand, 1) || findTrial(values, cand, 2) || findTrial(values, cand, 3);
+      if (!t) return null;
+      steps.push(trialStep(t, cand));
+      remove(cand, [[t.idx, t.digit]]);
+    }
+  }
+
+  /* Returns { type: 'place' | 'erase', idx, digit, steps } or null when solved.
+     Always picks the easiest solvable cell, whatever the player has selected. */
+  function explain(values, solution) {
+    const idx = values.findIndex((v, i) => v && v !== solution[i]);
+    if (idx >= 0) {
       const digit = values[idx];
       const clash = PEERS[idx].filter(p => values[p] === digit);
       return {
@@ -2459,33 +2500,14 @@ button:focus-visible {
         }]
       };
     }
+    if (!values.includes(0)) return null;
 
-    const empty = selected >= 0 && !values[selected];
-    let note = '';
-    let found = empty ? deduce(values, selected) : null;
-    if (!found) {
-      found = deduce(values);
-      if (found && empty) note = `${name(selected)} can't be worked out yet, so here is the next cell that can. `;
-    }
+    const found = deduce(values);
     if (found) {
-      const steps = singleSteps(values, found);
-      steps[0].text = note + steps[0].text;
-      return { type: 'place', idx: found.single.idx, digit: found.single.digit, steps };
+      return { type: 'place', idx: found.single.idx, digit: found.single.digit, steps: singleSteps(values, found) };
     }
-
-    const trial = trialSteps(values, empty ? selected : -1);
-    if (trial) return { type: 'place', ...trial };
-
-    const idx = empty ? selected : values.indexOf(0);
-    if (idx < 0) return null;
-    return {
-      type: 'place', idx, digit: solution[idx],
-      steps: [{
-        title: 'Revealed from the solution',
-        text: `This position is too deep to explain simply. ${name(idx)} is ${solution[idx]}.`,
-        target: idx, marks: { [idx]: [solution[idx]] }
-      }]
-    };
+    const hard = advanced(values);
+    return hard && { type: 'place', ...hard };
   }
 
   root.SudokuHints = { explain };
@@ -3275,7 +3297,7 @@ button:focus-visible {
       stepHint(1);
       return;
     }
-    const found = window.SudokuHints.explain(state.values, state.solution, state.selected);
+    const found = window.SudokuHints.explain(state.values, state.solution);
     if (!found) return;
     hint = { ...found, at: 0, snapshot: state.values.join('') };
     sfx.tap();
