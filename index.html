@@ -502,6 +502,35 @@ button:focus-visible {
   animation: unitFlash 0.55s ease;
 }
 
+/* Hint walkthrough highlights */
+.cell.hint-area { background: var(--cell-complete-flash); }
+.cell.hint-cause { background: var(--cell-same); box-shadow: inset 0 0 0 2px var(--primary); }
+.cell.hint-elim { background: var(--cell-error-bg); }
+.cell.hint-focus { background: var(--cell-hint-flash); }
+.cell.hint-target { background: var(--success-soft); box-shadow: inset 0 0 0 3px var(--success); }
+
+.hint-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hint-panel[hidden],
+.controls-column.hinting .action-bar,
+.controls-column.hinting .numpad,
+.controls-column.hinting .new-game-btn { display: none; }
+.hint-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hint-title { font-weight: 700; font-size: 0.98rem; }
+.hint-count { font-size: 0.78rem; font-weight: 600; color: var(--text-muted); }
+.hint-text { margin: 0; font-size: 0.9rem; line-height: 1.45; max-height: 7.5em; overflow-y: auto; }
+.hint-actions { display: grid; grid-template-columns: 1fr 1fr 1.6fr; gap: 8px; }
+.hint-actions button { height: 42px; padding: 0 8px; }
+.hint-actions button:disabled { opacity: 0.4; cursor: default; }
+
 /* Pencil Notes 3x3 mini grid */
 .notes-grid {
   position: absolute;
@@ -1432,6 +1461,20 @@ button:focus-visible {
           </button>
         </div>
 
+        <!-- Step-by-step hint -->
+        <div id="hintPanel" class="hint-panel" hidden>
+          <div class="hint-head">
+            <span id="hintTitle" class="hint-title"></span>
+            <span id="hintCount" class="hint-count"></span>
+          </div>
+          <p id="hintText" class="hint-text" aria-live="polite"></p>
+          <div class="hint-actions">
+            <button id="btnHintClose" class="secondary-btn" type="button">Close</button>
+            <button id="btnHintBack" class="secondary-btn" type="button">Back</button>
+            <button id="btnHintNext" class="primary-btn" type="button">Next</button>
+          </div>
+        </div>
+
         <!-- Number Pad 1-9 -->
         <div id="numpad" class="numpad" role="group" aria-label="Number pad"></div>
 
@@ -2095,6 +2138,360 @@ button:focus-visible {
 
 </script>
   <script>
+/* Hint explainer: finds the next logical move and describes it step by step */
+(function (root) {
+  'use strict';
+
+  const ALL = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  const rowOf = i => (i / 9) | 0;
+  const colOf = i => i % 9;
+  const boxOf = i => ((rowOf(i) / 3) | 0) * 3 + ((colOf(i) / 3) | 0);
+
+  const UNITS = [];
+  for (const type of ['box', 'row', 'column']) {
+    const of = type === 'box' ? boxOf : type === 'row' ? rowOf : colOf;
+    for (let n = 0; n < 9; n++) {
+      const cells = [];
+      for (let i = 0; i < 81; i++) if (of(i) === n) cells.push(i);
+      UNITS.push({ type, n, cells, name: `${type} ${n + 1}` });
+    }
+  }
+  const unitsOf = i => UNITS.filter(u => u.cells.includes(i));
+  const PEERS = Array.from({ length: 81 }, (_, i) =>
+    [...new Set(unitsOf(i).flatMap(u => u.cells))].filter(p => p !== i));
+
+  const name = i => `R${rowOf(i) + 1}C${colOf(i) + 1}`;
+  const names = cells => cells.map(name).join(', ');
+  const list = ds => ds.length < 2 ? ds.join('') : `${ds.slice(0, -1).join(', ')} and ${ds[ds.length - 1]}`;
+
+  function candidatesFor(values) {
+    return values.map((v, i) => v ? [] : ALL.filter(d => !PEERS[i].some(p => values[p] === d)));
+  }
+
+  function findSingle(values, cand, only) {
+    const cells = only === undefined ? [...Array(81).keys()] : [only];
+    // Hidden singles in a box are the easiest to spot, then rows and columns
+    for (const unit of UNITS) {
+      for (const d of ALL) {
+        const spots = unit.cells.filter(i => cand[i].includes(d));
+        if (spots.length === 1 && cells.includes(spots[0]) && unit.type === 'box') {
+          return { kind: 'hidden', idx: spots[0], digit: d, unit };
+        }
+      }
+    }
+    for (const i of cells) {
+      if (cand[i].length === 1) return { kind: 'naked', idx: i, digit: cand[i][0] };
+    }
+    for (const unit of UNITS) {
+      for (const d of ALL) {
+        const spots = unit.cells.filter(i => cand[i].includes(d));
+        if (spots.length === 1 && cells.includes(spots[0])) {
+          return { kind: 'hidden', idx: spots[0], digit: d, unit };
+        }
+      }
+    }
+    return null;
+  }
+
+  /* Each elimination lists what it removes and the absences it relies on */
+  function findElimination(cand) {
+    // Locked candidates (pointing / claiming)
+    for (const unit of UNITS) {
+      for (const d of ALL) {
+        const spots = unit.cells.filter(i => cand[i].includes(d));
+        if (spots.length < 2) continue;
+        for (const other of UNITS) {
+          if (other === unit || !spots.every(i => other.cells.includes(i))) continue;
+          const removes = other.cells
+            .filter(i => !unit.cells.includes(i) && cand[i].includes(d))
+            .map(i => [i, d]);
+          if (!removes.length) continue;
+          return {
+            title: 'Locked candidate',
+            text: `In ${unit.name}, ${d} can only go in ${names(spots)}. All of these are also in ${other.name}, so ${d} can be removed from ${names(removes.map(x => x[0]))}.`,
+            focus: spots, area: unit.cells.concat(other.cells), removes, show: [d],
+            needs: unit.cells.filter(i => !spots.includes(i)).map(i => [i, d])
+          };
+        }
+      }
+    }
+    // Naked pairs
+    for (const unit of UNITS) {
+      const two = unit.cells.filter(i => cand[i].length === 2);
+      for (let a = 0; a < two.length; a++) {
+        for (let b = a + 1; b < two.length; b++) {
+          const pair = cand[two[a]];
+          if (pair.join() !== cand[two[b]].join()) continue;
+          const cells = [two[a], two[b]];
+          const removes = [];
+          for (const i of unit.cells) {
+            if (cells.includes(i)) continue;
+            for (const d of pair) if (cand[i].includes(d)) removes.push([i, d]);
+          }
+          if (!removes.length) continue;
+          return {
+            title: 'Naked pair',
+            text: `${names(cells)} can each only be ${list(pair)}. Between them they use up both digits in ${unit.name}, so remove ${list(pair)} from its other cells.`,
+            focus: cells, area: unit.cells, removes, show: [...pair],
+            needs: cells.flatMap(i => ALL.filter(d => !pair.includes(d)).map(d => [i, d]))
+          };
+        }
+      }
+    }
+    // Hidden pairs
+    for (const unit of UNITS) {
+      for (let x = 1; x <= 9; x++) {
+        const xs = unit.cells.filter(i => cand[i].includes(x));
+        if (xs.length !== 2) continue;
+        for (let y = x + 1; y <= 9; y++) {
+          const ys = unit.cells.filter(i => cand[i].includes(y));
+          if (xs.join() !== ys.join()) continue;
+          const removes = xs.flatMap(i => cand[i].filter(d => d !== x && d !== y).map(d => [i, d]));
+          if (!removes.length) continue;
+          return {
+            title: 'Hidden pair',
+            text: `In ${unit.name}, ${x} and ${y} only fit in ${names(xs)}. Those two cells must hold them, so their other candidates can be removed.`,
+            focus: xs, area: unit.cells, removes, show: ALL,
+            needs: unit.cells.filter(i => !xs.includes(i)).flatMap(i => [[i, x], [i, y]])
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  /* Eliminate until a single appears, then keep only the eliminations it needed */
+  function deduce(values, only) {
+    const cand = candidatesFor(values);
+    const elims = [];
+    let single = findSingle(values, cand, only);
+    while (!single) {
+      const e = findElimination(cand);
+      if (!e) return null;
+      for (const [i, d] of e.removes) cand[i] = cand[i].filter(x => x !== d);
+      elims.push(e);
+      single = findSingle(values, cand, only);
+    }
+    const needed = new Set();
+    const need = (i, d) => needed.add(i * 10 + d);
+    if (single.kind === 'naked') {
+      ALL.forEach(d => { if (d !== single.digit) need(single.idx, d); });
+    } else {
+      single.unit.cells.forEach(i => { if (i !== single.idx) need(i, single.digit); });
+    }
+    const used = [];
+    for (let k = elims.length - 1; k >= 0; k--) {
+      const e = elims[k];
+      if (e.removes.some(([i, d]) => needed.has(i * 10 + d))) {
+        used.unshift(e);
+        e.needs.forEach(([i, d]) => need(i, d));
+      }
+    }
+    return { single, elims: used, cand };
+  }
+
+  function elimStep(e, cand) {
+    const marks = {};
+    for (const i of new Set(e.focus.concat(e.removes.map(x => x[0])))) {
+      marks[i] = cand[i].filter(d => e.show.includes(d));
+    }
+    return {
+      title: e.title, text: e.text, area: e.area, focus: e.focus,
+      elim: e.removes.map(x => x[0]), marks
+    };
+  }
+
+  function singleSteps(values, found) {
+    const { single, elims } = found;
+    const { idx, digit } = single;
+    const steps = [];
+    const cand = candidatesFor(values);
+    const elimSteps = () => elims.forEach(e => {
+      steps.push(elimStep(e, cand));
+      for (const [i, d] of e.removes) cand[i] = cand[i].filter(x => x !== d);
+    });
+
+    if (single.kind === 'naked') {
+      steps.push({
+        title: 'Naked single',
+        text: `Look at ${name(idx)}. We will check which digits are still possible there.`,
+        target: idx
+      });
+      const seen = new Set();
+      for (const type of ['row', 'column', 'box']) {
+        const unit = unitsOf(idx).find(u => u.type === type);
+        const causes = unit.cells.filter(i => values[i] && !seen.has(values[i]));
+        const found2 = causes.map(i => values[i]).sort();
+        if (!found2.length) continue;
+        found2.forEach(d => seen.add(d));
+        const left = ALL.filter(d => !seen.has(d));
+        steps.push({
+          title: `Check ${unit.name}`,
+          text: `${unit.name[0].toUpperCase() + unit.name.slice(1)} ${steps.length > 1 ? 'also rules out' : 'already has'} ${list(found2)}. Still possible: ${list(left)}.`,
+          target: idx, area: unit.cells, causes, marks: { [idx]: left }
+        });
+      }
+      elimSteps();
+      steps.push({
+        title: 'Only one digit left',
+        text: `${digit} is the only digit that fits in ${name(idx)}.`,
+        target: idx, marks: { [idx]: [digit] }
+      });
+    } else {
+      const { unit } = single;
+      steps.push({
+        title: 'Hidden single',
+        text: `Look at ${unit.name}. It still needs a ${digit}. Where can it go?`,
+        area: unit.cells
+      });
+      const empties = unit.cells.filter(i => !values[i]);
+      // Smallest practical set of existing digits that block the other empty cells
+      let open = empties.filter(i => i !== idx && PEERS[i].some(p => values[p] === digit));
+      const blocked = open.slice();
+      const causes = [];
+      while (open.length) {
+        let best = -1, bestHits = [];
+        for (let p = 0; p < 81; p++) {
+          if (values[p] !== digit) continue;
+          const hits = open.filter(i => PEERS[i].includes(p));
+          if (hits.length > bestHits.length) { best = p; bestHits = hits; }
+        }
+        causes.push(best);
+        open = open.filter(i => !bestHits.includes(i));
+      }
+      if (blocked.length) {
+        steps.push({
+          title: `Where ${digit} is blocked`,
+          text: `The ${digit}${causes.length > 1 ? 's' : ''} at ${names(causes)} ${causes.length > 1 ? 'rule' : 'rules'} out ${names(blocked)}, because a digit can't repeat in a row, column or box.`,
+          area: unit.cells, causes, elim: blocked
+        });
+      }
+      elimSteps();
+      const filled = unit.cells.length - empties.length;
+      steps.push({
+        title: 'Only one place left',
+        text: empties.length === 1
+          ? `${name(idx)} is the only empty cell in ${unit.name}, so it must be ${digit}.`
+          : `${name(idx)} is the only cell in ${unit.name} that can take ${digit}${filled ? ' (the rest are filled or ruled out)' : ''}.`,
+        area: unit.cells, target: idx, marks: { [idx]: [digit] }
+      });
+    }
+    return steps;
+  }
+
+  /* Follow singles after a guess until a contradiction shows up (or not) */
+  function disprove(values, idx, digit) {
+    const grid = values.slice();
+    grid[idx] = digit;
+    const chain = [];
+    for (;;) {
+      const cand = candidatesFor(grid);
+      const dead = cand.findIndex((c, i) => !grid[i] && !c.length);
+      if (dead >= 0) return { chain, why: `${name(dead)} has no digit left` };
+      for (const u of UNITS) {
+        for (const d of ALL) {
+          if (!u.cells.some(i => grid[i] === d || cand[i].includes(d))) {
+            return { chain, why: `${u.name} has no place left for ${d}` };
+          }
+        }
+      }
+      const s = findSingle(grid, cand);
+      if (!s) return null;
+      grid[s.idx] = s.digit;
+      chain.push([s.idx, s.digit]);
+    }
+  }
+
+  /* For positions beyond the patterns above: rule out the other candidates */
+  function trialSteps(values, preferred) {
+    const cand = candidatesFor(values);
+    const order = [...Array(81).keys()].filter(i => !values[i])
+      .sort((a, b) => cand[a].length - cand[b].length);
+    if (preferred >= 0) order.unshift(preferred);
+    for (const idx of order) {
+      const fails = [];
+      const survivors = [];
+      for (const d of cand[idx]) {
+        const r = disprove(values, idx, d);
+        if (r) fails.push({ d, ...r }); else survivors.push(d);
+      }
+      if (survivors.length !== 1) continue;
+      const digit = survivors[0];
+      const steps = [{
+        title: 'Test the candidates',
+        text: `No simple pattern works here. ${name(idx)} can be ${list(cand[idx])}. We will try the wrong ones and see what breaks.`,
+        target: idx, marks: { [idx]: cand[idx] }
+      }];
+      for (const f of fails) {
+        const moves = f.chain.map(([i, d]) => `${name(i)}=${d}`);
+        steps.push({
+          title: `Suppose it is ${f.d}`,
+          text: `${moves.length ? `Then these are forced: ${moves.join(', ')}. ` : ''}Now ${f.why}, so ${f.d} is wrong.`,
+          target: idx, elim: f.chain.map(x => x[0]),
+          marks: Object.fromEntries([[idx, [f.d]], ...f.chain.map(([i, d]) => [i, [d]])])
+        });
+      }
+      steps.push({
+        title: 'One candidate survives',
+        text: `Every other option leads to a contradiction, so ${name(idx)} must be ${digit}.`,
+        target: idx, marks: { [idx]: [digit] }
+      });
+      return { idx, digit, steps };
+    }
+    return null;
+  }
+
+  /* Returns { type: 'place' | 'erase', idx, digit, steps } or null when solved */
+  function explain(values, solution, selected) {
+    const wrong = values.map((v, i) => (v && v !== solution[i] ? i : -1)).filter(i => i >= 0);
+    if (wrong.length) {
+      const idx = wrong.includes(selected) ? selected : wrong[0];
+      const digit = values[idx];
+      const clash = PEERS[idx].filter(p => values[p] === digit);
+      return {
+        type: 'erase', idx, digit,
+        steps: [{
+          title: 'Fix a mistake first',
+          text: clash.length
+            ? `The ${digit} at ${name(idx)} repeats the ${digit} at ${names(clash)}. Remove it before going on.`
+            : `The ${digit} at ${name(idx)} breaks no rule yet, but it doesn't match the puzzle's only solution. Remove it before going on.`,
+          target: idx, causes: clash
+        }]
+      };
+    }
+
+    const empty = selected >= 0 && !values[selected];
+    let note = '';
+    let found = empty ? deduce(values, selected) : null;
+    if (!found) {
+      found = deduce(values);
+      if (found && empty) note = `${name(selected)} can't be worked out yet, so here is the next cell that can. `;
+    }
+    if (found) {
+      const steps = singleSteps(values, found);
+      steps[0].text = note + steps[0].text;
+      return { type: 'place', idx: found.single.idx, digit: found.single.digit, steps };
+    }
+
+    const trial = trialSteps(values, empty ? selected : -1);
+    if (trial) return { type: 'place', ...trial };
+
+    const idx = empty ? selected : values.indexOf(0);
+    if (idx < 0) return null;
+    return {
+      type: 'place', idx, digit: solution[idx],
+      steps: [{
+        title: 'Revealed from the solution',
+        text: `This position is too deep to explain simply. ${name(idx)} is ${solution[idx]}.`,
+        target: idx, marks: { [idx]: [solution[idx]] }
+      }]
+    };
+  }
+
+  root.SudokuHints = { explain };
+})(typeof self !== 'undefined' ? self : this);
+  </script>
+  <script>
 /* Sudoku — Mobile-first Sudoku.com-inspired game controller */
 (function () {
   'use strict';
@@ -2144,6 +2541,7 @@ button:focus-visible {
     undoStack: []                    // list of patches for undo
   };
 
+  let hint = null; // active walkthrough: { type, idx, digit, steps, at, snapshot }
   let timerHandle = null;
   let audioCtx = null;
 
@@ -2581,6 +2979,52 @@ button:focus-visible {
       btn.classList.toggle('completed', remaining <= 0);
       btn.disabled = remaining <= 0;
     }
+
+    renderHint();
+  }
+
+  function renderHint() {
+    // Any board change (or pause / game end) makes the walkthrough stale
+    if (hint && (state.paused || state.completed || state.gameOver || hint.snapshot !== state.values.join(''))) {
+      hint = null;
+    }
+    const panel = document.getElementById('hintPanel');
+    panel.hidden = !hint;
+    panel.parentElement.classList.toggle('hinting', !!hint);
+    const step = hint ? hint.steps[hint.at] : null;
+
+    for (let i = 0; i < 81; i++) {
+      const cell = cellEls[i];
+      cell.classList.remove('hint-area', 'hint-cause', 'hint-elim', 'hint-focus', 'hint-target');
+      if (!step) continue;
+      cell.classList.remove('selected', 'peer', 'same-digit');
+      const has = key => step[key] && step[key].includes(i);
+      if (step.target === i) cell.classList.add('hint-target');
+      else if (has('focus')) cell.classList.add('hint-focus');
+      else if (has('elim')) cell.classList.add('hint-elim');
+      else if (has('causes')) cell.classList.add('hint-cause');
+      else if (has('area')) cell.classList.add('hint-area');
+
+      const marks = step.marks && step.marks[i];
+      if (marks && !state.values[i]) {
+        const notesGrid = cell.lastElementChild;
+        notesGrid.hidden = false;
+        for (let d = 1; d <= 9; d++) {
+          notesGrid.children[d - 1].textContent = marks.includes(d) ? String(d) : '';
+          notesGrid.children[d - 1].classList.remove('note-match');
+        }
+      }
+    }
+
+    if (!step) return;
+    const last = hint.at === hint.steps.length - 1;
+    document.getElementById('hintTitle').textContent = step.title;
+    document.getElementById('hintCount').textContent = `Step ${hint.at + 1} of ${hint.steps.length}`;
+    document.getElementById('hintText').textContent = step.text;
+    document.getElementById('hintText').scrollTop = 0;
+    document.getElementById('btnHintBack').disabled = hint.at === 0;
+    document.getElementById('btnHintNext').textContent =
+      !last ? 'Next' : hint.type === 'erase' ? 'Remove it' : `Fill in ${hint.digit}`;
   }
 
   function renderAll() {
@@ -2827,27 +3271,45 @@ button:focus-visible {
 
   function giveHint() {
     if (state.paused || state.completed || state.gameOver) return;
-    let target = state.selected;
+    if (hint) {
+      stepHint(1);
+      return;
+    }
+    const found = window.SudokuHints.explain(state.values, state.solution, state.selected);
+    if (!found) return;
+    hint = { ...found, at: 0, snapshot: state.values.join('') };
+    sfx.tap();
+    renderBoard();
+  }
 
-    // If no cell selected or selected cell is already correct/given, choose a random open cell
-    if (
-      target < 0 ||
-      state.puzzle[target] !== 0 ||
-      state.values[target] === state.solution[target]
-    ) {
-      const candidates = [];
-      for (let i = 0; i < 81; i++) {
-        if (state.puzzle[i] === 0 && state.values[i] !== state.solution[i]) {
-          candidates.push(i);
-        }
-      }
-      if (!candidates.length) return;
-      target = candidates[(Math.random() * candidates.length) | 0];
+  function closeHint() {
+    hint = null;
+    renderBoard();
+  }
+
+  function stepHint(delta) {
+    if (!hint) return;
+    const next = hint.at + delta;
+    if (next >= hint.steps.length) {
+      applyHint();
+      return;
+    }
+    hint.at = Math.max(0, next);
+    sfx.tap();
+    renderBoard();
+  }
+
+  function applyHint() {
+    const { type, idx: target, digit } = hint;
+    hint = null;
+    state.selected = target;
+
+    if (type === 'erase') {
+      eraseCell();
+      return;
     }
 
-    const digit = state.solution[target];
     const changes = [{ idx: target, prevVal: state.values[target], prevNote: state.notes[target] }];
-    state.selected = target;
     state.values[target] = digit;
     state.notes[target] = 0;
 
@@ -2878,7 +3340,7 @@ button:focus-visible {
     if (state.completed || state.gameOver) return;
     state.paused = !state.paused;
     sfx.tap();
-    renderInfo();
+    renderAll();
     saveGame();
   }
 
@@ -2985,6 +3447,9 @@ button:focus-visible {
     elBtnErase.addEventListener('click', eraseCell);
     elBtnNotes.addEventListener('click', toggleNotesMode);
     elBtnHint.addEventListener('click', giveHint);
+    document.getElementById('btnHintNext').addEventListener('click', () => stepHint(1));
+    document.getElementById('btnHintBack').addEventListener('click', () => stepHint(-1));
+    document.getElementById('btnHintClose').addEventListener('click', closeHint);
 
     elBtnPauseMobile.addEventListener('click', togglePause);
     elBtnPauseDesktop.addEventListener('click', togglePause);
@@ -3041,6 +3506,10 @@ button:focus-visible {
       if (e.key === 'Escape') {
         if (!elModalLevels.hidden) {
           closeModal(elModalLevels);
+          return;
+        }
+        if (hint && !isAnyModalOpen()) {
+          closeHint();
           return;
         }
         if (!isAnyModalOpen()) togglePause();
